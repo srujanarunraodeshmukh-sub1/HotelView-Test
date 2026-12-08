@@ -12,7 +12,12 @@ import java.util.Map;
 @NoArgsConstructor
 public class SalesAnalyticsDTO {
     private Double totalRevenue;
+
     private Long totalOrders;
+
+    // Expense analytics
+    private Double totalExpenseAmount;
+
     private Map<String, PeriodStats> chartData;
 
     @Data
@@ -22,5 +27,6 @@ public class SalesAnalyticsDTO {
     public static class PeriodStats {
         private Double revenue;
         private Long orders;
+
     }
 }

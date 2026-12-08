@@ -7,6 +7,12 @@ import org.springframework.data.mongodb.core.aggregation.*;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.stereotype.Repository;
 
+import org.bson.Document;
+import org.bson.types.Decimal128;
+import org.springframework.data.mongodb.core.query.Query;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.LinkedHashMap;
@@ -58,11 +64,22 @@ public class SalesAggregationRepository {
             grandTotalOrders += ord;
         }
 
-        return SalesAnalyticsDTO.builder()
-                .totalRevenue(grandTotalRevenue)
-                .totalOrders(grandTotalOrders)
-                .chartData(chartData)
-                .build();
+        SalesAnalyticsDTO analytics =
+                SalesAnalyticsDTO.builder()
+                        .totalRevenue(grandTotalRevenue)
+                        .totalOrders(grandTotalOrders)
+                        .chartData(chartData)
+                        .build();
+
+        LocalDate today = LocalDate.parse(todayDate);
+
+        return includeExpenseAnalytics(
+                hotelId,
+                today,
+                today,
+                AnalyticsPeriod.TODAY,
+                analytics
+        );
     }
 
     // ✅ WEEK - uses checkoutDate string range
@@ -111,11 +128,20 @@ public class SalesAggregationRepository {
             grandTotalOrders += ord;
         }
 
-        return SalesAnalyticsDTO.builder()
-                .totalRevenue(grandTotalRevenue)
-                .totalOrders(grandTotalOrders)
-                .chartData(chartData)
-                .build();
+        SalesAnalyticsDTO analytics =
+                SalesAnalyticsDTO.builder()
+                        .totalRevenue(grandTotalRevenue)
+                        .totalOrders(grandTotalOrders)
+                        .chartData(chartData)
+                        .build();
+
+        return includeExpenseAnalytics(
+                hotelId,
+                monday,
+                todayIST,
+                AnalyticsPeriod.WEEK,
+                analytics
+        );
     }
 
     // ✅ MONTH - uses checkoutDate string range
@@ -159,11 +185,20 @@ public class SalesAggregationRepository {
             grandTotalOrders += ord;
         }
 
-        return SalesAnalyticsDTO.builder()
-                .totalRevenue(grandTotalRevenue)
-                .totalOrders(grandTotalOrders)
-                .chartData(chartData)
-                .build();
+        SalesAnalyticsDTO analytics =
+                SalesAnalyticsDTO.builder()
+                        .totalRevenue(grandTotalRevenue)
+                        .totalOrders(grandTotalOrders)
+                        .chartData(chartData)
+                        .build();
+
+        return includeExpenseAnalytics(
+                hotelId,
+                firstOfMonth,
+                todayIST,
+                AnalyticsPeriod.MONTH,
+                analytics
+        );
     }
 
     // ✅ YEAR - uses checkoutDate string range
@@ -208,10 +243,112 @@ public class SalesAggregationRepository {
             grandTotalOrders += ord;
         }
 
-        return SalesAnalyticsDTO.builder()
-                .totalRevenue(grandTotalRevenue)
-                .totalOrders(grandTotalOrders)
-                .chartData(chartData)
-                .build();
+        SalesAnalyticsDTO analytics =
+                SalesAnalyticsDTO.builder()
+                        .totalRevenue(grandTotalRevenue)
+                        .totalOrders(grandTotalOrders)
+                        .chartData(chartData)
+                        .build();
+
+        return includeExpenseAnalytics(
+                hotelId,
+                firstOfYear,
+                todayIST,
+                AnalyticsPeriod.YEAR,
+                analytics
+        );
+    }
+
+    private enum AnalyticsPeriod {
+        TODAY,
+        WEEK,
+        MONTH,
+        YEAR
+    }
+
+    private BigDecimal readExpenseAmount(Object value) {
+
+        if (value == null) {
+            return BigDecimal.ZERO;
+        }
+
+        if (value instanceof Decimal128 decimal128) {
+            return decimal128.bigDecimalValue();
+        }
+
+        if (value instanceof BigDecimal bigDecimal) {
+            return bigDecimal;
+        }
+
+        if (value instanceof Number number) {
+            return new BigDecimal(number.toString());
+        }
+
+        return BigDecimal.ZERO;
+    }
+
+    private double roundAmount(BigDecimal amount) {
+
+        return amount
+                .setScale(2, RoundingMode.HALF_UP)
+                .doubleValue();
+    }
+
+    private SalesAnalyticsDTO includeExpenseAnalytics(
+            String hotelId,
+            LocalDate startDate,
+            LocalDate endDate,
+            AnalyticsPeriod period,
+            SalesAnalyticsDTO analytics
+    ) {
+
+        // 1. Fetch daily expense documents
+        Query query = new Query(
+                Criteria.where("restaurantId").is(hotelId)
+                        .and("date")
+                        .gte(startDate.toString())
+                        .lte(endDate.toString())
+        );
+
+        query.fields()
+                .include("expense");
+
+        List<Document> dailyDocuments =
+                mongoTemplate.find(
+                        query,
+                        Document.class,
+                        "daily_item_summary"
+                );
+
+        BigDecimal grandTotalExpense = BigDecimal.ZERO;
+
+        for (Document dailyDoc : dailyDocuments) {
+
+            List<Document> expenses =
+                    dailyDoc.getList(
+                            "expense",
+                            Document.class
+                    );
+
+            if (expenses == null || expenses.isEmpty()) {
+                continue;
+            }
+
+            for (Document expense : expenses) {
+
+                BigDecimal amount = readExpenseAmount(
+                        expense.get("totalAmount")
+                );
+
+                grandTotalExpense =
+                        grandTotalExpense.add(amount);
+            }
+        }
+
+        analytics.setTotalExpenseAmount(
+                roundAmount(grandTotalExpense)
+        );
+
+        return analytics;
     }
 }

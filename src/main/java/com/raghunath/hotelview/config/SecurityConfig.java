@@ -213,6 +213,9 @@ public class SecurityConfig {
                         // 7. BUY & SELL
                         .requestMatchers("/api/v1/items/**").access(requireRoleAndUserType(Set.of("ADMIN"), Set.of("BUYANDSELL")))
 
+
+                        .requestMatchers(HttpMethod.POST, "/api/v1/orders/expense").access(restaurantOnlyWaiterChefAdmin)
+
                         // 8. ACCOUNT OPERATIONS
                         .requestMatchers("/api/v1/admin/logout", "/api/v1/employees/logout").authenticated()
 

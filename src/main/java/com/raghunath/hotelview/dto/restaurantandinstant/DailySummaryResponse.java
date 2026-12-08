@@ -38,6 +38,11 @@ public class DailySummaryResponse {
     private Double totalQtySold;
     private List<ItemSummaryDto> itemSummary;
 
+    // Expense Summary
+    private Double totalExpenseAmount;
+
+    private List<ExpenseSummaryDto> expense;
+
     @Getter
     @Setter
     @AllArgsConstructor
@@ -81,5 +86,21 @@ public class DailySummaryResponse {
         private Double creditBillToday;
         private Double creditPendingToday;
         private Double creditReceivedToday;
+    }
+
+    @Getter
+    @Setter
+    @AllArgsConstructor
+    @NoArgsConstructor
+    @Builder
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    public static class ExpenseSummaryDto {
+        private String expenseId;
+        private String expenseAddedBy;
+        private String item;
+        private Double price;
+        private String takenFrom;
+        private Double totalAmount;
+        private String expenseTime;
     }
 }

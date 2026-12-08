@@ -260,6 +260,33 @@ public class OrderController {
         }
     }
 
+    @PostMapping("/expense")
+    public ResponseEntity<Map<String, Object>> addExpense(
+            @RequestHeader("Authorization") String authHeader,
+            @Valid @RequestBody ExpenseRequest request
+    ) {
+
+        // Validate restaurant/instant user
+        String hotelId = getHotelId();
+
+        // Extract JWT token
+        String token = authHeader.substring(7).trim();
+
+        // Extract actual logged-in user ID
+        String actualLoggedInUser =
+                jwtUtil.extractUserId(token);
+
+        // Save expense
+        Map<String, Object> response =
+                orderService.addExpense(
+                        hotelId,
+                        actualLoggedInUser,
+                        request
+                );
+
+        return ResponseEntity.ok(response);
+    }
+
     // 11. PUBLIC WEBHOOK: Receives orders from Zomato/Swiggy
     @PostMapping("/webhook")
     public ResponseEntity<String> receiveExternalOrder(@RequestBody OrderWebhookDTO externalOrder) {

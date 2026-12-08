@@ -25,6 +25,23 @@ import org.springframework.util.StringUtils;
 import com.mongodb.client.result.UpdateResult;
 import org.bson.types.ObjectId;
 
+import com.raghunath.hotelview.dto.restaurantandinstant.ExpenseRequest;
+import org.springframework.cache.annotation.CacheEvict;
+import org.bson.Document;
+import org.bson.types.Decimal128;
+
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Update;
+
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.UUID;
+import java.util.ArrayList;
+import java.util.Map;
+import java.util.LinkedHashMap;
+
 import org.bson.Document;
 
 import java.util.ArrayList;
@@ -1852,18 +1869,257 @@ public class OrderService {
             }
         }
 
+        // ===============================
+// DAILY EXPENSE SUMMARY
+// ===============================
+
+        BigDecimal totalExpenseAmount = BigDecimal.ZERO;
+
+        List<DailySummaryResponse.ExpenseSummaryDto>
+                expenseList = new ArrayList<>();
+
+        if (itemDoc != null) {
+
+            List<Document> rawExpenses =
+                    itemDoc.getList(
+                            "expense",
+                            Document.class
+                    );
+
+            if (rawExpenses != null) {
+
+                for (Document expenseDoc : rawExpenses) {
+
+                    BigDecimal amount = readExpenseDecimal(
+                            expenseDoc.get("totalAmount")
+                    );
+
+                    Object rawPrice = expenseDoc.get("price");
+
+                    Double price = rawPrice != null
+                            ? readExpenseDecimal(rawPrice)
+                            .setScale(
+                                    2,
+                                    RoundingMode.HALF_UP
+                            )
+                            .doubleValue()
+                            : null;
+
+                    totalExpenseAmount =
+                            totalExpenseAmount.add(amount);
+
+                    DailySummaryResponse.ExpenseSummaryDto
+                            expenseSummary =
+                            DailySummaryResponse
+                                    .ExpenseSummaryDto.builder()
+
+                                    .expenseId(
+                                            expenseDoc.getString(
+                                                    "expenseId"
+                                            )
+                                    )
+
+                                    .expenseAddedBy(
+                                            expenseDoc.getString(
+                                                    "expenseAddedBy"
+                                            )
+                                    )
+
+                                    .item(
+                                            expenseDoc.getString(
+                                                    "item"
+                                            )
+                                    )
+
+                                    .price(price)
+
+                                    .takenFrom(
+                                            expenseDoc.getString(
+                                                    "takenFrom"
+                                            )
+                                    )
+
+                                    .totalAmount(
+                                            amount.setScale(
+                                                    2,
+                                                    RoundingMode.HALF_UP
+                                            ).doubleValue()
+                                    )
+
+                                    .expenseTime(
+                                            expenseDoc.getString(
+                                                    "expenseTime"
+                                            )
+                                    )
+
+                                    .build();
+
+                    expenseList.add(expenseSummary);
+                }
+            }
+        }
+
         return DailySummaryResponse.builder()
+
                 .id(docId != null ? docId : staffDocId)
+
                 .date(date)
+
                 .restaurantId(hotelId)
+
                 .totalStaffCollection(totalStaffColl)
+
                 .totalTaxCollected(totalTaxColl)
-                .gstBreakdown(rootGstBreakdown.isEmpty() ? null : rootGstBreakdown)
+
+                .gstBreakdown(
+                        rootGstBreakdown.isEmpty()
+                                ? null
+                                : rootGstBreakdown
+                )
+
                 .staffSummary(staffList)
+
                 .totalQtySold(totalQty)
+
                 .itemSummary(itemList)
+
                 .creditBillSummary(creditBillSummary)
+
+                // New expense fields
+                .totalExpenseAmount(
+                        totalExpenseAmount
+                                .setScale(
+                                        2,
+                                        RoundingMode.HALF_UP
+                                )
+                                .doubleValue()
+                )
+
+                .expense(expenseList)
+
                 .build();
+    }
+
+    @Caching(evict = {
+
+            @CacheEvict(
+                    value = "orderCache",
+                    key = "#hotelId + '-today'"
+            ),
+
+            @CacheEvict(
+                    value = "orderCache",
+                    key = "#hotelId + '-week'"
+            ),
+
+            @CacheEvict(
+                    value = "orderCache",
+                    key = "#hotelId + '-month'"
+            ),
+
+            @CacheEvict(
+                    value = "orderCache",
+                    key = "#hotelId + '-year'"
+            )
+    })
+    public Map<String, Object> addExpense(
+            String hotelId,
+            String actualLoggedInUser,
+            ExpenseRequest request
+    ) {
+
+        // 1. Get current date and time in IST
+        LocalDateTime now = LocalDateTime.now(
+                ZoneId.of("Asia/Kolkata")
+        );
+
+        String todayStr = now.format(
+                DateTimeFormatter.ISO_LOCAL_DATE
+        );
+
+        String expenseTime = now.format(
+                DateTimeFormatter.ofPattern("HH:mm:ss")
+        );
+
+        // 2. Generate existing daily item document ID
+        String itemDocId = hotelId + "_"
+                + todayStr + "_ITEMS";
+
+        // 3. Generate unique expense ID
+        String expenseId = UUID.randomUUID().toString();
+
+        // 4. Prepare expense document
+        Document expenseDocument = new Document()
+                .append("expenseId", expenseId)
+                .append("expenseAddedBy", actualLoggedInUser)
+                .append("item", request.getItem().trim())
+                .append("price", request.getPrice() != null
+                        ? request.getPrice().doubleValue()
+                        : null)
+                .append("takenFrom", request.getTakenFrom().trim())
+                .append("totalAmount",
+                        request.getTotalAmount().doubleValue())
+                .append("expenseTime", expenseTime);
+
+        // 5. Find existing daily item summary document
+        Query query = new Query(
+                Criteria.where("_id").is(itemDocId)
+        );
+
+        // 6. Append expense without modifying sales data
+        Update update = new Update()
+                .setOnInsert("restaurantId", hotelId)
+                .setOnInsert("date", todayStr)
+                .setOnInsert("items", new ArrayList<>())
+                .setOnInsert("totalQtySold", 0.0)
+                .setOnInsert("totalProfit", 0.0)
+                .push("expense", expenseDocument)
+                .inc("totalExpenseAmount",
+                        new Decimal128(request.getTotalAmount()));
+
+        // 7. Update existing document or create a new one
+        mongoTemplate.upsert(
+                query,
+                update,
+                "daily_item_summary"
+        );
+
+        // 8. Prepare response
+        Map<String, Object> response = new LinkedHashMap<>();
+
+        response.put("message", "Expense added successfully");
+        response.put("expenseId", expenseId);
+        response.put("restaurantId", hotelId);
+        response.put("expenseAddedBy", actualLoggedInUser);
+        response.put("date", todayStr);
+        response.put("expenseTime", expenseTime);
+        response.put("item", request.getItem().trim());
+        response.put("price", request.getPrice());
+        response.put("takenFrom", request.getTakenFrom().trim());
+        response.put("totalAmount", request.getTotalAmount());
+
+        return response;
+    }
+
+    private BigDecimal readExpenseDecimal(Object value) {
+
+        if (value == null) {
+            return BigDecimal.ZERO;
+        }
+
+        if (value instanceof Decimal128 decimal128) {
+            return decimal128.bigDecimalValue();
+        }
+
+        if (value instanceof BigDecimal bigDecimal) {
+            return bigDecimal;
+        }
+
+        if (value instanceof Number number) {
+            return new BigDecimal(number.toString());
+        }
+
+        return BigDecimal.ZERO;
     }
 
     private Double readCreditMetric(
