@@ -807,11 +807,6 @@ public class CompletedOrderService {
                 .is(menuItem.getId())
                 .and("hotelId").is(hotelId);
 
-        // Prevent negative inventory
-        if (stockDelta < 0) {
-            criteria.and("totalQuantity")
-                    .gte(-stockDelta);
-        }
 
         Query query = new Query(criteria);
 
@@ -831,6 +826,15 @@ public class CompletedOrderService {
                             + menuItem.getName()
             );
         }
+
+        log.info(
+                "[STOCK_ADJUSTMENT] Hotel: {}, Item: {}, Old Qty: {}, New Qty: {}, Stock Delta: {}",
+                hotelId,
+                menuItem.getName(),
+                oldStockQuantity,
+                newStockQuantity,
+                stockDelta
+        );
     }
 
     private void adjustDailyStaffSales(
