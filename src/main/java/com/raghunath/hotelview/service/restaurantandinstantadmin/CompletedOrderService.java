@@ -347,30 +347,192 @@ public class CompletedOrderService {
             @CacheEvict(value = "orderCache", key = "#hotelId + '-today'"),
             @CacheEvict(value = "orderCache", key = "#hotelId + '-week'"),
             @CacheEvict(value = "orderCache", key = "#hotelId + '-month'"),
-            @CacheEvict(value = "orderCache", key = "#hotelId + '-year'")
+            @CacheEvict(value = "orderCache", key = "#hotelId + '-year'"),
+            @CacheEvict(value = "menuSummaryCache", key = "#hotelId"),
+            @CacheEvict(value = "menuCache", key = "#hotelId")
     })
     @Transactional
-    public void deleteCompletedOrderById(String hotelId, String orderId) {
-        CompletedOrder order = completeOrderRepository.findById(orderId)
-                .orElseThrow(() -> new RuntimeException("Completed order not found with ID: " + orderId));
+    public void deleteCompletedOrderById(
+            String hotelId,
+            String orderId
+    ) {
 
-        if (!order.getHotelId().equals(hotelId)) {
-            throw new RuntimeException("Unauthorized action. Resource isolation block mismatch.");
+        log.info(
+                "[DELETE_COMPLETED] Deleting completed order: {}",
+                orderId
+        );
+
+        // 1. Fetch original completed order
+        CompletedOrder order =
+                completeOrderRepository.findById(orderId)
+                        .orElseThrow(() ->
+                                new RuntimeException(
+                                        "Completed order not found with ID: "
+                                                + orderId
+                                )
+                        );
+
+        // 2. Validate hotel ownership
+        if (!hotelId.equals(order.getHotelId())) {
+
+            throw new RuntimeException(
+                    "Unauthorized action. Resource isolation block mismatch."
+            );
         }
 
-        // Deduct history values from Customer profiles
-        if (StringUtils.hasText(order.getCustomerMobile()) && !"0000000000".equals(order.getCustomerMobile())) {
-            Query query = new Query(Criteria.where("hotelId").is(hotelId).and("customerMobile").is(order.getCustomerMobile()));
-            Update update = new Update()
+        // 3. Validate original checkout date
+        if (!StringUtils.hasText(order.getCheckoutDate())) {
+
+            throw new RuntimeException(
+                    "Original checkout date is missing."
+            );
+        }
+
+        try {
+
+            java.time.LocalDate.parse(
+                    order.getCheckoutDate()
+            );
+
+        } catch (java.time.format.DateTimeParseException e) {
+
+            throw new RuntimeException(
+                    "Invalid original checkout date.",
+                    e
+            );
+        }
+
+        // 4. Get original payable amount
+        double totalPayable =
+                order.getTotalPayable() != null
+                        ? order.getTotalPayable()
+                        : 0.0;
+
+        if (!Double.isFinite(totalPayable)
+                || totalPayable < 0) {
+
+            throw new RuntimeException(
+                    "Invalid completed order payable amount."
+            );
+        }
+
+        // 5. Restore inventory stock and deduct item sales
+        if (order.getAllOrders() != null
+                && !order.getAllOrders().isEmpty()) {
+
+            for (KitchenOrderSnapshot snapshot
+                    : order.getAllOrders()) {
+
+                if (snapshot == null
+                        || snapshot.getItems() == null
+                        || snapshot.getItems().isEmpty()) {
+
+                    continue;
+                }
+
+                for (OrderItem item : snapshot.getItems()) {
+
+                    if (item == null) {
+                        continue;
+                    }
+
+                    // Get original sold quantity
+                    String originalQuantity =
+                            item.getQuantity();
+
+                    double soldQty =
+                            parseSoldQuantity(
+                                    originalQuantity
+                            );
+
+                    if (soldQty == 0.0) {
+                        continue;
+                    }
+
+                    // 5.1 Restore inventory stock
+                    adjustCompletedOrderStock(
+                            hotelId,
+                            item,
+                            originalQuantity,
+                            "0"
+                    );
+
+                    // 5.2 Deduct original sold quantity
+                    // from original date-wise summary
+                    adjustDailyItemSales(
+                            order,
+                            item,
+                            -soldQty
+                    );
+
+                    log.info(
+                            "[DELETE_COMPLETED] Item: {}, Restored Stock Quantity: {}, Deducted Sales Quantity: {}",
+                            item.getItemName(),
+                            soldQty,
+                            soldQty
+                    );
+                }
+            }
+        }
+
+        // 6. Deduct original employee's sales amount
+        // and restaurant's total collection
+        if (totalPayable != 0.0) {
+
+            adjustDailyStaffSales(
+                    order,
+                    -totalPayable
+            );
+
+            log.info(
+                    "[DELETE_COMPLETED] Staff sales deducted. Employee: {}, Amount: {}, Date: {}",
+                    order.getCheckoutBy(),
+                    totalPayable,
+                    order.getCheckoutDate()
+            );
+        }
+
+        // 7. Deduct customer purchase history
+        if (StringUtils.hasText(order.getCustomerMobile())
+                && !"0000000000".equals(
+                order.getCustomerMobile()
+        )) {
+
+            Query customerQuery = new Query(
+                    Criteria.where("hotelId")
+                            .is(hotelId)
+                            .and("customerMobile")
+                            .is(order.getCustomerMobile())
+            );
+
+            Update customerUpdate = new Update()
                     .inc("totalOrders", -1)
-                    .inc("totalAmountPaid", -order.getTotalPayable());
+                    .inc(
+                            "totalAmountPaid",
+                            -totalPayable
+                    );
 
-            mongoTemplate.updateFirst(query, update, CustomerDetails.class);
+            mongoTemplate.updateFirst(
+                    customerQuery,
+                    customerUpdate,
+                    CustomerDetails.class
+            );
         }
 
-        // Hard drop from MongoDB collection
+        // 8. Permanently delete completed order
         completeOrderRepository.delete(order);
-        log.info("DELETE_COMPLETED: Permanently removed finalized order document record ID: {}", orderId);
+
+        // 9. Update sales synchronization version
+        long version =
+                versionService.bumpSalesAndGet(hotelId);
+
+        log.info(
+                "[DELETE_COMPLETED] Permanently removed finalized order. Order ID: {}, Employee: {}, Amount: {}, Version: {}",
+                orderId,
+                order.getCheckoutBy(),
+                totalPayable,
+                version
+        );
     }
 
     @CacheEvict(value = "dashboardStatsCache", key = "#hotelId")
@@ -471,6 +633,332 @@ public class CompletedOrderService {
         }).collect(Collectors.toList());
     }
 
+    private MenuItem resolveInventoryItem(
+            String hotelId,
+            OrderItem item
+    ) {
+
+        if (item == null) {
+            return null;
+        }
+
+        if ("EXTERNAL".equalsIgnoreCase(item.getItemId())) {
+            return null;
+        }
+
+        if (StringUtils.hasText(item.getItemId())) {
+
+            Query idQuery = new Query(
+                    Criteria.where("_id")
+                            .is(item.getItemId().trim())
+                            .and("hotelId").is(hotelId)
+            );
+
+            MenuItem menuItem = mongoTemplate.findOne(
+                    idQuery,
+                    MenuItem.class
+            );
+
+            if (menuItem != null) {
+                return menuItem;
+            }
+        }
+
+        if (!StringUtils.hasText(item.getItemName())) {
+            return null;
+        }
+
+        String cleanName = item.getItemName()
+                .split("//", 2)[0]
+                .trim();
+
+        Query nameQuery = new Query(
+                Criteria.where("hotelId").is(hotelId)
+                        .and("name").regex(
+                                "^" + java.util.regex.Pattern
+                                        .quote(cleanName) + "$",
+                                "i"
+                        )
+        );
+
+        List<MenuItem> matches = mongoTemplate.find(
+                nameQuery,
+                MenuItem.class
+        );
+
+        if (matches.size() > 1) {
+            throw new IllegalStateException(
+                    "Multiple inventory items found: " + cleanName
+            );
+        }
+
+        return matches.isEmpty() ? null : matches.get(0);
+    }
+
+    private double parseSoldQuantity(String quantity) {
+
+        if (!StringUtils.hasText(quantity)) {
+            return 1.0;
+        }
+
+        String cleanQuantity = quantity
+                .split("//", 2)[0]
+                .trim();
+
+        String numericPart = cleanQuantity
+                .replaceAll("[^0-9.\\-]", "");
+
+        if (numericPart.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Invalid item quantity: " + quantity
+            );
+        }
+
+        double value = Double.parseDouble(numericPart);
+
+        if (!Double.isFinite(value) || value < 0) {
+            throw new IllegalArgumentException(
+                    "Invalid item quantity: " + quantity
+            );
+        }
+
+        return value;
+    }
+
+    private double calculateInventoryQuantity(
+            MenuItem menuItem,
+            String quantity
+    ) {
+
+        double numericQuantity = parseSoldQuantity(quantity);
+
+        String quantityText = quantity != null
+                ? quantity.toLowerCase(Locale.ROOT)
+                .split("//", 2)[0].trim()
+                : "";
+
+        String inventoryUnit = menuItem.getUnit() != null
+                ? menuItem.getUnit()
+                : menuItem.getTotalquantityUnit();
+
+        inventoryUnit = inventoryUnit != null
+                ? inventoryUnit.toUpperCase(Locale.ROOT)
+                : "PIECE";
+
+        if (quantityText.contains("ml")
+                && "LITER".equals(inventoryUnit)) {
+
+            return numericQuantity / 1000.0;
+        }
+
+        if (quantityText.contains("gm")
+                && "KG".equals(inventoryUnit)) {
+
+            return numericQuantity / 1000.0;
+        }
+
+        return numericQuantity;
+    }
+
+    private void adjustCompletedOrderStock(
+            String hotelId,
+            OrderItem item,
+            String oldQuantity,
+            String newQuantity
+    ) {
+
+        MenuItem menuItem = resolveInventoryItem(
+                hotelId,
+                item
+        );
+
+        if (menuItem == null) {
+
+            if ("EXTERNAL".equalsIgnoreCase(item.getItemId())) {
+                return;
+            }
+
+            throw new IllegalStateException(
+                    "Inventory item not found: "
+                            + item.getItemName()
+            );
+        }
+
+        double oldStockQuantity =
+                calculateInventoryQuantity(
+                        menuItem,
+                        oldQuantity
+                );
+
+        double newStockQuantity =
+                calculateInventoryQuantity(
+                        menuItem,
+                        newQuantity
+                );
+
+        double stockDelta =
+                oldStockQuantity - newStockQuantity;
+
+        if (stockDelta == 0.0) {
+            return;
+        }
+
+        Criteria criteria = Criteria.where("_id")
+                .is(menuItem.getId())
+                .and("hotelId").is(hotelId);
+
+        // Prevent negative inventory
+        if (stockDelta < 0) {
+            criteria.and("totalQuantity")
+                    .gte(-stockDelta);
+        }
+
+        Query query = new Query(criteria);
+
+        Update update = new Update()
+                .inc("totalQuantity", stockDelta)
+                .set("updatedAt", LocalDateTime.now());
+
+        var result = mongoTemplate.updateFirst(
+                query,
+                update,
+                MenuItem.class
+        );
+
+        if (result.getMatchedCount() == 0) {
+            throw new IllegalStateException(
+                    "Stock adjustment failed or insufficient stock: "
+                            + menuItem.getName()
+            );
+        }
+    }
+
+    private void adjustDailyStaffSales(
+            CompletedOrder order,
+            double financialDelta
+    ) {
+
+        if (financialDelta == 0.0) {
+            return;
+        }
+
+        String hotelId = order.getHotelId();
+        String checkoutDate = order.getCheckoutDate();
+
+        if (!StringUtils.hasText(checkoutDate)) {
+            throw new IllegalStateException(
+                    "Original checkout date is missing"
+            );
+        }
+
+        String staffIdentifier = order.getCheckoutBy() != null
+                ? order.getCheckoutBy()
+                : "SYSTEM";
+
+        // Resolve username to employee ID,
+        // following the original checkout logic
+        Query employeeQuery = new Query(
+                Criteria.where("hotelId").is(hotelId)
+                        .and("username").is(staffIdentifier)
+        );
+
+        Employee employee = mongoTemplate.findOne(
+                employeeQuery,
+                Employee.class,
+                "employees"
+        );
+
+        if (employee != null && employee.getId() != null) {
+            staffIdentifier = employee.getId();
+        }
+
+        String staffDocId = hotelId + "_"
+                + checkoutDate + "_STAFF";
+
+        Query staffQuery = new Query(
+                Criteria.where("_id").is(staffDocId)
+                        .and("restaurantId").is(hotelId)
+                        .and("staff.staffId").is(staffIdentifier)
+        );
+
+        Update staffUpdate = new Update()
+                .inc("totalCollection", financialDelta)
+                .inc("staff.$.amount", financialDelta);
+
+        var result = mongoTemplate.updateFirst(
+                staffQuery,
+                staffUpdate,
+                "daily_staff_summary"
+        );
+
+        if (result.getMatchedCount() == 0) {
+            throw new IllegalStateException(
+                    "Original staff summary not found: "
+                            + staffIdentifier
+            );
+        }
+    }
+
+    private void adjustDailyItemSales(
+            CompletedOrder order,
+            OrderItem item,
+            double quantityDelta
+    ) {
+
+        if (quantityDelta == 0.0) {
+            return;
+        }
+
+        if (!StringUtils.hasText(item.getItemId())) {
+            throw new IllegalStateException(
+                    "Original item ID is missing"
+            );
+        }
+
+        String hotelId = order.getHotelId();
+        String checkoutDate = order.getCheckoutDate();
+
+        if (!StringUtils.hasText(checkoutDate)) {
+            throw new IllegalStateException(
+                    "Original checkout date is missing"
+            );
+        }
+
+        String itemDocId = hotelId + "_"
+                + checkoutDate + "_ITEMS";
+
+        Query itemQuery = new Query(
+                Criteria.where("_id").is(itemDocId)
+                        .and("restaurantId").is(hotelId)
+                        .and("items").elemMatch(
+                                Criteria.where("itemId")
+                                        .is(item.getItemId().trim())
+                                        .and("qty")
+                                        .gte(Math.max(
+                                                0.0,
+                                                -quantityDelta
+                                        ))
+                        )
+        );
+
+        Update itemUpdate = new Update()
+                .inc("totalQtySold", quantityDelta)
+                .inc("items.$.qty", quantityDelta);
+
+        var result = mongoTemplate.updateFirst(
+                itemQuery,
+                itemUpdate,
+                "daily_item_summary"
+        );
+
+        if (result.getMatchedCount() == 0) {
+            throw new IllegalStateException(
+                    "Daily item summary missing or inconsistent: "
+                            + item.getItemName()
+            );
+        }
+    }
+
     /**
      * 11. EDIT COMPLETED ORDER (Strict Overrides, 7-Day Limit & Inventory Stock Sync)
      * Overwrites quantities directly across all multi-block sub-orders, saves historical billing totals,
@@ -497,253 +985,431 @@ public class CompletedOrderService {
             @CacheEvict(value = "menuCache", key = "#hotelId")
     })
     @Transactional
-    public Long editCompletedOrderDetails(String hotelId, String orderId, CompletedOrderEditDTO editDto) {
-        log.info("[EDIT_ORDER] Hitting editCompletedOrderDetails for orderId: {}", orderId);
+    public Long editCompletedOrderDetails(
+            String hotelId,
+            String orderId,
+            CompletedOrderEditDTO editDto
+    ) {
 
-        // 1. Fetch original order from DB
+        log.info(
+                "[EDIT_ORDER] Hitting editCompletedOrderDetails for orderId: {}",
+                orderId
+        );
+
+        // 1. Fetch original completed order
         CompletedOrder order = completeOrderRepository.findById(orderId)
-                .orElseThrow(() -> new RuntimeException("Completed order record not found"));
+                .orElseThrow(() -> new RuntimeException(
+                        "Completed order record not found"
+                ));
 
-        if (!order.getHotelId().equals(hotelId)) {
-            throw new RuntimeException("Unauthorized action on this resource workspace");
+        // 2. Validate hotel ownership
+        if (!hotelId.equals(order.getHotelId())) {
+            throw new RuntimeException(
+                    "Unauthorized action on this resource workspace"
+            );
         }
 
-        // 2. Date Timeline Validation (7 Days)
-        if (order.getCheckoutDate() != null) {
-            try {
-                java.time.LocalDate checkoutDate = java.time.LocalDate.parse(order.getCheckoutDate());
-                java.time.LocalDate todayIST = java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata"));
+        // 3. Validate total payable before modifying anything
+        if (editDto.getCustomTotalPayable() == null) {
+            throw new RuntimeException(
+                    "Total payable field value must be explicitly provided for this update operation."
+            );
+        }
 
-                if (checkoutDate.plusDays(7).isBefore(todayIST)) {
-                    throw new RuntimeException("Modification denied: This completed order is older than 7 days.");
-                }
-            } catch (java.time.format.DateTimeParseException e) {
-                log.error("DATE_PARSE_ERROR: Failed to validate checkout timeline for order {}", orderId);
+        if (!Double.isFinite(editDto.getCustomTotalPayable())
+                || editDto.getCustomTotalPayable() < 0) {
+
+            throw new RuntimeException(
+                    "Total payable must be a valid non-negative amount."
+            );
+        }
+
+        // 4. Validate original checkout date and 7-day restriction
+        if (!StringUtils.hasText(order.getCheckoutDate())) {
+            throw new RuntimeException(
+                    "Original checkout date is missing."
+            );
+        }
+
+        try {
+
+            java.time.LocalDate checkoutDate =
+                    java.time.LocalDate.parse(
+                            order.getCheckoutDate()
+                    );
+
+            java.time.LocalDate todayIST =
+                    java.time.LocalDate.now(
+                            java.time.ZoneId.of("Asia/Kolkata")
+                    );
+
+            if (checkoutDate.plusDays(7).isBefore(todayIST)) {
+
+                throw new RuntimeException(
+                        "Modification denied: This completed order is older than 7 days."
+                );
             }
+
+        } catch (java.time.format.DateTimeParseException e) {
+
+            log.error(
+                    "DATE_PARSE_ERROR: Failed to validate checkout timeline for order {}",
+                    orderId,
+                    e
+            );
+
+            throw new RuntimeException(
+                    "Invalid original checkout date."
+            );
         }
 
-        if (order.getAllOrders() == null || order.getAllOrders().isEmpty()) {
-            throw new RuntimeException("This completed order contains no inner order structural array elements");
+        // 5. Validate existing kitchen order snapshots
+        if (order.getAllOrders() == null
+                || order.getAllOrders().isEmpty()) {
+
+            throw new RuntimeException(
+                    "This completed order contains no inner order structural array elements"
+            );
         }
 
-        // 3. MAP ITEM-LEVEL TAXES, PRICES, SUBTOTALS & ADJUST INVENTORY
-        if (editDto.getItems() != null && !editDto.getItems().isEmpty()) {
-            for (CompletedOrderEditDTO.UpdatedItemPayload incomingItem : editDto.getItems()) {
+        // 6. Store original financial values
+        double oldTotalPayable = order.getTotalPayable() != null
+                ? order.getTotalPayable()
+                : 0.0;
 
-                String incomingId = incomingItem.getItemId() != null ? incomingItem.getItemId().trim() : "";
+        double finalTotalPayable =
+                editDto.getCustomTotalPayable();
 
-                String incomingNameClean = incomingItem.getItemName() != null ? incomingItem.getItemName().trim() : "";
-                incomingNameClean = incomingNameClean.contains("//") ? incomingNameClean.split("//")[0].trim() : incomingNameClean;
+        // 7. Update item quantities, inventory, item sales,
+        // prices, GST and subtotals
+        if (editDto.getItems() != null
+                && !editDto.getItems().isEmpty()) {
+
+            for (CompletedOrderEditDTO.UpdatedItemPayload incomingItem
+                    : editDto.getItems()) {
+
+                if (incomingItem == null) {
+                    continue;
+                }
+
+                String incomingId =
+                        incomingItem.getItemId() != null
+                                ? incomingItem.getItemId().trim()
+                                : "";
+
+                String incomingNameClean =
+                        incomingItem.getItemName() != null
+                                ? incomingItem.getItemName().trim()
+                                : "";
+
+                incomingNameClean =
+                        incomingNameClean.contains("//")
+                                ? incomingNameClean.split("//", 2)[0].trim()
+                                : incomingNameClean;
+
                 String finalIncomingName = incomingNameClean;
 
-                // Locate matching DB Item.
-                // 🌟 PRIMARY: exact match on itemId (Mongo _id of the menu item) when the
-                // frontend supplied one — unambiguous, no cleaning/regex required.
-                // 🌟 FALLBACK: legacy fuzzy name match, kept only for older orders whose
-                // stored line items predate the itemId field.
+                // 7.1 Locate original completed order item
                 OrderItem originalDbItem;
-                if (org.springframework.util.StringUtils.hasText(incomingId)) {
-                    originalDbItem = order.getAllOrders().stream()
-                            .filter(ko -> ko != null && ko.getItems() != null)
+
+                if (StringUtils.hasText(incomingId)) {
+
+                    originalDbItem = order.getAllOrders()
+                            .stream()
+                            .filter(ko ->
+                                    ko != null
+                                            && ko.getItems() != null
+                            )
                             .flatMap(ko -> ko.getItems().stream())
-                            .filter(item -> item != null && incomingId.equals(item.getItemId()))
+                            .filter(item ->
+                                    item != null
+                                            && incomingId.equals(
+                                            item.getItemId()
+                                    )
+                            )
                             .findFirst()
-                            .orElseThrow(() -> new RuntimeException("Item with id '" + incomingId + "' does not exist in the original bill. Only modifications are allowed."));
+                            .orElseThrow(() ->
+                                    new RuntimeException(
+                                            "Item with id '" + incomingId
+                                                    + "' does not exist in the original bill. "
+                                                    + "Only modifications are allowed."
+                                    )
+                            );
+
                 } else {
-                    originalDbItem = order.getAllOrders().stream()
-                            .filter(ko -> ko != null && ko.getItems() != null)
+
+                    originalDbItem = order.getAllOrders()
+                            .stream()
+                            .filter(ko ->
+                                    ko != null
+                                            && ko.getItems() != null
+                            )
                             .flatMap(ko -> ko.getItems().stream())
                             .filter(item -> {
-                                if (item == null || item.getItemName() == null) return false;
-                                String cleanDbName = item.getItemName().replaceAll("[\\r\\n]", "").trim().toLowerCase();
-                                String cleanPayloadName = finalIncomingName.replaceAll("[\\r\\n]", "").trim().toLowerCase();
-                                return cleanDbName.equals(cleanPayloadName);
+
+                                if (item == null
+                                        || item.getItemName() == null) {
+
+                                    return false;
+                                }
+
+                                String cleanDbName =
+                                        item.getItemName()
+                                                .replaceAll("[\\r\\n]", "")
+                                                .split("//", 2)[0]
+                                                .trim()
+                                                .toLowerCase(
+                                                        java.util.Locale.ROOT
+                                                );
+
+                                String cleanPayloadName =
+                                        finalIncomingName
+                                                .replaceAll("[\\r\\n]", "")
+                                                .trim()
+                                                .toLowerCase(
+                                                        java.util.Locale.ROOT
+                                                );
+
+                                return cleanDbName.equals(
+                                        cleanPayloadName
+                                );
                             })
                             .findFirst()
-                            .orElseThrow(() -> new RuntimeException("Item '" + finalIncomingName + "' does not exist in the original bill. Only modifications are allowed."));
+                            .orElseThrow(() ->
+                                    new RuntimeException(
+                                            "Item '" + finalIncomingName
+                                                    + "' does not exist in the original bill. "
+                                                    + "Only modifications are allowed."
+                                    )
+                            );
                 }
 
-                // Inventory Adjustment
+                // 7.2 Adjust inventory and daily item sales
                 if (incomingItem.getQuantity() != null) {
-                    String cleanOldQtyStr = originalDbItem.getQuantity() != null ? originalDbItem.getQuantity().trim().toLowerCase() : "1";
-                    cleanOldQtyStr = cleanOldQtyStr.contains("//") ? cleanOldQtyStr.split("//")[0].trim() : cleanOldQtyStr;
 
-                    String cleanNewQtyStr = incomingItem.getQuantity().trim().toLowerCase();
-                    cleanNewQtyStr = cleanNewQtyStr.contains("//") ? cleanNewQtyStr.split("//")[0].trim() : cleanNewQtyStr;
+                    String oldQuantity =
+                            originalDbItem.getQuantity();
 
-                    double oldNumericValue = 1.0;
-                    double newNumericValue = 1.0;
+                    String newQuantity =
+                            incomingItem.getQuantity()
+                                    .split("//", 2)[0]
+                                    .trim()
+                                    .toLowerCase(
+                                            java.util.Locale.ROOT
+                                    );
 
-                    try {
-                        String oldNumericPart = cleanOldQtyStr.replaceAll("[^0-9.]", "");
-                        if (org.springframework.util.StringUtils.hasText(oldNumericPart)) {
-                            oldNumericValue = Double.parseDouble(oldNumericPart);
-                        }
-
-                        String newNumericPart = cleanNewQtyStr.replaceAll("[^0-9.]", "");
-                        if (org.springframework.util.StringUtils.hasText(newNumericPart)) {
-                            newNumericValue = Double.parseDouble(newNumericPart);
-                        }
-                    } catch (Exception e) {
-                        throw new RuntimeException("Quantity for '" + originalDbItem.getItemName() + "' must contain valid numeric configurations.");
+                    if (!StringUtils.hasText(newQuantity)) {
+                        throw new RuntimeException(
+                                "Quantity cannot be empty for item: "
+                                        + originalDbItem.getItemName()
+                        );
                     }
 
-                    if (newNumericValue < 0) {
-                        throw new RuntimeException("Quantity for '" + originalDbItem.getItemName() + "' cannot be negative.");
+                    double oldQty =
+                            parseSoldQuantity(oldQuantity);
+
+                    double newQty =
+                            parseSoldQuantity(newQuantity);
+
+                    double quantityDelta = newQty - oldQty;
+
+                    // Adjust available inventory stock.
+                    // Also handles changes in measurement units.
+                    adjustCompletedOrderStock(
+                            hotelId,
+                            originalDbItem,
+                            oldQuantity,
+                            newQuantity
+                    );
+
+                    // Adjust original date-wise item sales
+                    if (quantityDelta != 0.0) {
+
+                        adjustDailyItemSales(
+                                order,
+                                originalDbItem,
+                                quantityDelta
+                        );
                     }
 
-                    String itemUnit = originalDbItem.getUnit() != null ? originalDbItem.getUnit().toUpperCase() : "PIECE";
-                    double oldCalculatedDeduction = oldNumericValue;
-                    double newCalculatedDeduction = newNumericValue;
+                    log.info(
+                            "[EDIT_ORDER] Item: {}, Old Quantity: {}, New Quantity: {}, Delta: {}",
+                            originalDbItem.getItemName(),
+                            oldQty,
+                            newQty,
+                            quantityDelta
+                    );
 
-                    if (cleanOldQtyStr.contains("ml") && "LITER".equals(itemUnit)) {
-                        oldCalculatedDeduction = oldNumericValue / 1000.0;
-                    } else if (cleanOldQtyStr.contains("gm") && "KG".equals(itemUnit)) {
-                        oldCalculatedDeduction = oldNumericValue / 1000.0;
-                    }
-
-                    if (cleanNewQtyStr.contains("ml") && "LITER".equals(itemUnit)) {
-                        newCalculatedDeduction = newNumericValue / 1000.0;
-                    } else if (cleanNewQtyStr.contains("gm") && "KG".equals(itemUnit)) {
-                        newCalculatedDeduction = newNumericValue / 1000.0;
-                    }
-
-                    double inventoryStockAdjustmentDelta = newCalculatedDeduction - oldCalculatedDeduction;
-
-                    if (inventoryStockAdjustmentDelta != 0.0) {
-                        try {
-                            Query stockQuery;
-                            String matchDescriptor;
-
-                            // 🌟 PRIMARY: match menu_items by its real _id (originalDbItem.getItemId()),
-                            // which is the same itemId captured on the order line at checkout time.
-                            // This is exact — no name cleaning, no regex ambiguity.
-                            if (org.springframework.util.StringUtils.hasText(originalDbItem.getItemId())) {
-                                stockQuery = new Query(Criteria.where("_id").is(originalDbItem.getItemId())
-                                        .and("hotelId").is(hotelId));
-                                matchDescriptor = "itemId=" + originalDbItem.getItemId();
-                            } else {
-                                // 🌟 FALLBACK: legacy name-based match for old orders with no itemId stored.
-                                String cleanDbItemName = originalDbItem.getItemName()
-                                        .replaceAll("[\\r\\n]", "")
-                                        .trim();
-                                cleanDbItemName = cleanDbItemName.contains("//")
-                                        ? cleanDbItemName.split("//")[0].trim()
-                                        : cleanDbItemName;
-
-                                stockQuery = new Query(Criteria.where("hotelId").is(hotelId)
-                                        .and("name").regex("^" + java.util.regex.Pattern.quote(cleanDbItemName) + "$", "i"));
-                                matchDescriptor = "name=" + cleanDbItemName;
-                            }
-
-                            Update stockUpdate = new Update().inc("totalQuantity", -inventoryStockAdjustmentDelta);
-
-                            com.mongodb.client.result.UpdateResult stockResult =
-                                    mongoTemplate.updateFirst(stockQuery, stockUpdate, MenuItem.class);
-
-                            log.info("[EDIT_ORDER] Stock adjust ({}) hotelId={}: delta={}, matched={}, modified={}",
-                                    matchDescriptor, hotelId, inventoryStockAdjustmentDelta,
-                                    stockResult.getMatchedCount(), stockResult.getModifiedCount());
-
-                            if (stockResult.getMatchedCount() == 0) {
-                                log.warn("INVENTORY_EDIT_NO_MATCH: No menu_items document matched ({}) hotelId='{}'. Stock was NOT adjusted.",
-                                        matchDescriptor, hotelId);
-                            }
-                        } catch (Exception e) {
-                            log.error("INVENTORY_EDIT_CRITICAL_ERR: Failed stock adjustment for item '{}'", originalDbItem.getItemName(), e);
-                        }
-                    }
-
-                    originalDbItem.setQuantity(cleanNewQtyStr);
+                    // Update actual completed order quantity
+                    originalDbItem.setQuantity(newQuantity);
                 }
 
-                // Price & Subtotal Updates
+                // 7.3 Update item price
                 if (incomingItem.getPrice() != null) {
-                    originalDbItem.setPrice(incomingItem.getPrice());
+
+                    originalDbItem.setPrice(
+                            incomingItem.getPrice()
+                    );
                 }
+
+                // 7.4 Update item unit
                 if (incomingItem.getUnit() != null) {
-                    originalDbItem.setUnit(incomingItem.getUnit());
+
+                    originalDbItem.setUnit(
+                            incomingItem.getUnit()
+                    );
                 }
+
+                // 7.5 Update item-level GST
                 if (incomingItem.getGst() != null) {
-                    originalDbItem.setGst(incomingItem.getGst()); // 🌟 Save/Update item-level GST string
+
+                    originalDbItem.setGst(
+                            incomingItem.getGst()
+                    );
                 }
+
+                // 7.6 Update pre-subtotal
                 if (incomingItem.getPreSubTotal() != null) {
-                    originalDbItem.setPreSubTotal(incomingItem.getPreSubTotal());
+
+                    originalDbItem.setPreSubTotal(
+                            incomingItem.getPreSubTotal()
+                    );
+
                 } else if (incomingItem.getSubTotal() != null) {
-                    originalDbItem.setPreSubTotal(incomingItem.getSubTotal());
+
+                    originalDbItem.setPreSubTotal(
+                            incomingItem.getSubTotal()
+                    );
                 }
+
+                // 7.7 Update subtotal
                 if (incomingItem.getSubTotal() != null) {
-                    originalDbItem.setSubTotal(incomingItem.getSubTotal());
+
+                    originalDbItem.setSubTotal(
+                            incomingItem.getSubTotal()
+                    );
                 }
             }
         }
 
-        // 4. RECALCULATE KITCHEN ORDER SNAPSHOT BLOCK TOTALS
-        for (KitchenOrderSnapshot subOrder : order.getAllOrders()) {
-            if (subOrder != null && subOrder.getItems() != null) {
-                double computedBlockTotal = subOrder.getItems().stream()
-                        .filter(java.util.Objects::nonNull)
-                        .mapToDouble(item -> item.getSubTotal() != null ? item.getSubTotal() : 0.0)
-                        .sum();
+        // 8. Recalculate kitchen order snapshot totals
+        for (KitchenOrderSnapshot subOrder
+                : order.getAllOrders()) {
+
+            if (subOrder != null
+                    && subOrder.getItems() != null) {
+
+                double computedBlockTotal =
+                        subOrder.getItems()
+                                .stream()
+                                .filter(java.util.Objects::nonNull)
+                                .mapToDouble(item ->
+                                        item.getSubTotal() != null
+                                                ? item.getSubTotal()
+                                                : 0.0
+                                )
+                                .sum();
+
                 subOrder.setTotalAmount(computedBlockTotal);
             }
         }
 
-        // 5. APPLY TOP-LEVEL FINANCIAL & GST OVERRIDES
+        // 9. Apply top-level financial updates
         if (editDto.getGrandTotal() != null) {
-            order.setGrandTotal(editDto.getGrandTotal());
+
+            order.setGrandTotal(
+                    editDto.getGrandTotal()
+            );
         }
+
         if (editDto.getDiscountAmount() != null) {
-            order.setDiscountAmount(editDto.getDiscountAmount());
+
+            order.setDiscountAmount(
+                    editDto.getDiscountAmount()
+            );
         }
+
         if (editDto.getDiscountPercent() != null) {
-            order.setDiscountPercent(editDto.getDiscountPercent());
+
+            order.setDiscountPercent(
+                    editDto.getDiscountPercent()
+            );
         }
 
-        // 🌟 SAVE / OVERWRITE GST BREAKDOWN ARRAY
+        // 10. Update GST breakdown array
         if (editDto.getGsttype() != null) {
-            order.setGsttype(editDto.getGsttype());
+
+            order.setGsttype(
+                    editDto.getGsttype()
+            );
         }
 
-        if (editDto.getCustomTotalPayable() == null) {
-            throw new RuntimeException("Total payable field value must be explicitly provided for this update operation.");
-        }
-
-        double oldTotalPayable = order.getTotalPayable() != null ? order.getTotalPayable() : 0.0;
-        double finalTotalPayable = Math.max(0.0, editDto.getCustomTotalPayable());
-
+        // 11. Update previous and current payable amount
         order.setLastTotalPayable(oldTotalPayable);
         order.setTotalPayable(finalTotalPayable);
 
-        // Save updated order to MongoDB
-        long version = versionService.bumpSalesAndGet(hotelId);
-        order.setUpdatedAt(version);
-        completeOrderRepository.save(order);
-
-        // 6. ADJUST CUSTOMER & DAILY STAFF SUMMARY METRICS
-        double financialDelta = finalTotalPayable - oldTotalPayable;
+        // 12. Calculate financial difference
+        double financialDelta =
+                finalTotalPayable - oldTotalPayable;
 
         if (financialDelta != 0.0) {
-            if (org.springframework.util.StringUtils.hasText(order.getCustomerMobile()) && !"0000000000".equals(order.getCustomerMobile())) {
-                Query query = new Query(Criteria.where("hotelId").is(hotelId).and("customerMobile").is(order.getCustomerMobile()));
-                Update update = new Update().inc("totalAmountPaid", financialDelta);
-                mongoTemplate.updateFirst(query, update, CustomerDetails.class);
+
+            // 12.1 Update customer purchase history
+            if (StringUtils.hasText(order.getCustomerMobile())
+                    && !"0000000000".equals(
+                    order.getCustomerMobile()
+            )) {
+
+                Query customerQuery = new Query(
+                        Criteria.where("hotelId")
+                                .is(hotelId)
+                                .and("customerMobile")
+                                .is(order.getCustomerMobile())
+                );
+
+                Update customerUpdate = new Update()
+                        .inc(
+                                "totalAmountPaid",
+                                financialDelta
+                        );
+
+                mongoTemplate.updateFirst(
+                        customerQuery,
+                        customerUpdate,
+                        CustomerDetails.class
+                );
             }
 
-            try {
-                String targetDate = order.getCheckoutDate() != null ? order.getCheckoutDate() : java.time.LocalDate.now(java.time.ZoneId.of("Asia/Kolkata")).toString();
-                String staffDocId = hotelId + "_" + targetDate + "_STAFF";
+            // 12.2 Update original employee's sales
+            // and restaurant total collection
+            adjustDailyStaffSales(
+                    order,
+                    financialDelta
+            );
 
-                Query staffDocQuery = new Query(Criteria.where("_id").is(staffDocId));
-                Update staffUpdate = new Update().inc("totalCollection", financialDelta);
-
-                mongoTemplate.updateFirst(staffDocQuery, staffUpdate, "daily_staff_summary");
-            } catch (Exception e) {
-                log.error("STAFF_ANALYTICS_DELTA_ERR: Failed updating staff summary for order {}", orderId, e);
-            }
+            log.info(
+                    "[EDIT_ORDER] Staff sales adjusted. Order: {}, Employee: {}, Old Amount: {}, New Amount: {}, Delta: {}",
+                    orderId,
+                    order.getCheckoutBy(),
+                    oldTotalPayable,
+                    finalTotalPayable,
+                    financialDelta
+            );
         }
 
-        log.info("[EDIT_ORDER] CompletedOrder updated successfully for orderId: {}", orderId);
+        // 13. Update sales synchronization version
+        long version =
+                versionService.bumpSalesAndGet(hotelId);
+
+        order.setUpdatedAt(version);
+
+        // 14. Save updated completed order
+        completeOrderRepository.save(order);
+
+        log.info(
+                "[EDIT_ORDER] CompletedOrder updated successfully for orderId: {}",
+                orderId
+        );
 
         return version;
     }
