@@ -19,7 +19,6 @@ public class ExpenseRequest {
     @Digits(integer = 12, fraction = 2)
     private BigDecimal price;
 
-    @NotBlank(message = "Taken from is required")
     private String takenFrom;
 
     @NotNull(message = "Total amount is required")

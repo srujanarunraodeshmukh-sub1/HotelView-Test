@@ -1720,6 +1720,39 @@ public class OrderService {
         versionService.bumpTables(hotelId);
     }
 
+    private String getExpenseAddedByName(
+            String hotelId,
+            String userId
+    ) {
+
+        // 1. Check whether the logged-in user is an Admin
+        Admin admin = adminRepository.findById(userId)
+                .orElse(null);
+
+        if (admin != null
+                && hotelId.equals(admin.getHotelId())) {
+
+            return admin.getName();
+        }
+
+        // 2. Check whether the logged-in user is an Employee
+        Employee employee = employeeRepository.findById(userId)
+                .orElse(null);
+
+        if (employee != null
+                && hotelId.equals(employee.getHotelId())) {
+
+            return employee.getName() != null
+                    && !employee.getName().isBlank()
+                    ? employee.getName()
+                    : employee.getUsername();
+        }
+
+        throw new RuntimeException(
+                "Logged-in user not found for this restaurant"
+        );
+    }
+
     /**
      * 10. FETCH TODAY'S SUMMARY DATA
      * (Automatically returns the updated tax and staff fields)
@@ -1925,6 +1958,10 @@ public class OrderService {
                                             )
                                     )
 
+                                    .expenseAddedByName(
+                                            expenseDoc.getString("expenseAddedByName")
+                                    )
+
                                     .item(
                                             expenseDoc.getString(
                                                     "item"
@@ -2048,15 +2085,35 @@ public class OrderService {
         // 3. Generate unique expense ID
         String expenseId = UUID.randomUUID().toString();
 
+        String expenseAddedByName = getExpenseAddedByName(
+                hotelId,
+                actualLoggedInUser
+        );
+
+        // 5. Handle optional price
+        Double price = request.getPrice() != null
+                ? request.getPrice().doubleValue()
+                : null;
+
+        // 6. Handle optional takenFrom
+        String takenFrom = request.getTakenFrom() != null
+                && !request.getTakenFrom().isBlank()
+                ? request.getTakenFrom().trim()
+                : null;
+
+        double totalAmount =
+                request.getTotalAmount().doubleValue();
+
         // 4. Prepare expense document
         Document expenseDocument = new Document()
                 .append("expenseId", expenseId)
                 .append("expenseAddedBy", actualLoggedInUser)
+                .append("expenseAddedByName", expenseAddedByName)
                 .append("item", request.getItem().trim())
                 .append("price", request.getPrice() != null
                         ? request.getPrice().doubleValue()
                         : null)
-                .append("takenFrom", request.getTakenFrom().trim())
+                .append("takenFrom", takenFrom)
                 .append("totalAmount",
                         request.getTotalAmount().doubleValue())
                 .append("expenseTime", expenseTime);
@@ -2091,11 +2148,12 @@ public class OrderService {
         response.put("expenseId", expenseId);
         response.put("restaurantId", hotelId);
         response.put("expenseAddedBy", actualLoggedInUser);
+        response.put("expenseAddedByName", expenseAddedByName);
         response.put("date", todayStr);
         response.put("expenseTime", expenseTime);
         response.put("item", request.getItem().trim());
-        response.put("price", request.getPrice());
-        response.put("takenFrom", request.getTakenFrom().trim());
+        response.put("price", price);
+        response.put("takenFrom", takenFrom);
         response.put("totalAmount", request.getTotalAmount());
 
         return response;

@@ -97,6 +97,7 @@ public class DailySummaryResponse {
     public static class ExpenseSummaryDto {
         private String expenseId;
         private String expenseAddedBy;
+        private String expenseAddedByName;
         private String item;
         private Double price;
         private String takenFrom;
