@@ -11,6 +11,10 @@ import com.raghunath.hotelview.repository.restaurantandinstant.AdminRepository;
 import com.raghunath.hotelview.repository.restaurantandinstant.EmployeeRepository;
 import com.raghunath.hotelview.repository.restaurantandinstant.EmployeeRefreshTokenRepository;
 
+import com.raghunath.hotelview.dto.restaurantandinstant.EmployeeExpensePageResponse;
+
+import java.time.LocalDate;
+
 import com.raghunath.hotelview.security.JwtUtil;
 
 import lombok.RequiredArgsConstructor;
@@ -47,6 +51,8 @@ public class EmployeeService {
     private final EmployeeUpdateService updateService;
 
     private final EmployeeArchiveService archiveService;
+
+    private final EmployeeQueryService employeeQueryService;
 
     // ==========================================
     // REGISTER EMPLOYEE
@@ -121,6 +127,36 @@ public class EmployeeService {
                 employeeId,
                 request
         );
+    }
+
+    public EmployeeExpensePageResponse
+    getEmployeeExpensesPaged(
+
+            String hotelId,
+
+            String employeeId,
+
+            int pageNumber,
+
+            LocalDate fromDate,
+
+            LocalDate toDate
+
+    ) {
+
+        return employeeQueryService
+                .getEmployeeExpensesPaged(
+
+                        hotelId,
+
+                        employeeId,
+
+                        pageNumber,
+
+                        fromDate,
+
+                        toDate
+                );
     }
 
     // ==========================================

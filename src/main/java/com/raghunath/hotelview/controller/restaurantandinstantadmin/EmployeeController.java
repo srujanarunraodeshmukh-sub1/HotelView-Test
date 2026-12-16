@@ -10,6 +10,17 @@ import jakarta.validation.Valid;
 
 import lombok.RequiredArgsConstructor;
 
+import com.raghunath.hotelview.dto.restaurantandinstant.EmployeeExpensePageResponse;
+
+import org.springframework.format.annotation.DateTimeFormat;
+
+import org.springframework.security.core.Authentication;
+
+import org.springframework.security.access.prepost.PreAuthorize;
+
+import java.time.LocalDate;
+import java.util.Map;
+
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -322,6 +333,75 @@ public class EmployeeController {
         return ResponseEntity.ok(
                 "Employee logged out successfully"
         );
+    }
+
+    @GetMapping("/{employeeId}/expenses")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<?> getEmployeeExpenses(
+
+            @PathVariable String employeeId,
+
+            @RequestParam(defaultValue = "0")
+            int page,
+
+            @RequestParam(required = false)
+            @DateTimeFormat(
+                    iso = DateTimeFormat.ISO.DATE
+            )
+            LocalDate fromDate,
+
+            @RequestParam(required = false)
+            @DateTimeFormat(
+                    iso = DateTimeFormat.ISO.DATE
+            )
+            LocalDate toDate,
+
+            Authentication authentication
+
+    ) {
+
+        // 1. Validate restaurant/instant user
+
+        userTypeAccessGuard.enforceUserTypeForCurrentUser(
+                "RESTAURANT",
+                "INSTANT"
+        );
+
+        // 2. Extract logged-in hotel ID
+
+        String hotelId =
+                authentication.getName();
+
+        try {
+
+            // 3. Fetch employee expense history
+
+            EmployeeExpensePageResponse response =
+                    employeeService.getEmployeeExpensesPaged(
+
+                            hotelId,
+
+                            employeeId,
+
+                            page,
+
+                            fromDate,
+
+                            toDate
+                    );
+
+            return ResponseEntity.ok(response);
+
+        } catch (IllegalArgumentException exception) {
+
+            return ResponseEntity.badRequest().body(
+
+                    Map.of(
+                            "message",
+                            exception.getMessage()
+                    )
+            );
+        }
     }
 
     // ==========================================

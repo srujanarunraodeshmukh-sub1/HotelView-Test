@@ -43,6 +43,9 @@ public class EmployeeResponse {
 
     private BigDecimal salaryAmount;
 
+    @Builder.Default
+    private BigDecimal currentMonthPaidAmount = BigDecimal.ZERO;
+
     private String salaryType;
 
     private LocalDateTime createdAt;
