@@ -10,6 +10,7 @@ import org.springframework.stereotype.Component;
 
 import java.security.Key;
 import java.util.Date;
+import java.util.UUID;
 import java.util.HashMap;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
@@ -59,6 +60,130 @@ public class JwtUtil {
                 .build()
                 .parseClaimsJws(token)
                 .getBody();
+    }
+
+    public String generateEmployeeAccessToken(
+            String employeeId,
+            String hotelId,
+            String role,
+            String userType,
+            long tokenVersion
+    ) {
+
+        return generateEmployeeToken(
+                employeeId,
+                hotelId,
+                role,
+                userType,
+                tokenVersion,
+                "ACCESS",
+                15 * 60 * 1000L
+        );
+    }
+
+    public String generateEmployeeRefreshToken(
+            String employeeId,
+            String hotelId,
+            String role,
+            String userType,
+            long tokenVersion
+    ) {
+
+        return generateEmployeeToken(
+                employeeId,
+                hotelId,
+                role,
+                userType,
+                tokenVersion,
+                "REFRESH",
+                7 * 24 * 60 * 60 * 1000L
+        );
+    }
+
+    private String generateEmployeeToken(
+            String employeeId,
+            String hotelId,
+            String role,
+            String userType,
+            long tokenVersion,
+            String tokenType,
+            long expirationMillis
+    ) {
+
+        Date now = new Date();
+
+        return Jwts.builder()
+
+                .setId(UUID.randomUUID().toString())
+
+                .setSubject(employeeId)
+
+                .claim("hotelId", hotelId)
+
+                .claim("role", role)
+
+                .claim("userType", userType)
+
+                .claim("tokenVersion", tokenVersion)
+
+                .claim("tokenType", tokenType)
+
+                .setIssuedAt(now)
+
+                .setExpiration(
+                        new Date(
+                                now.getTime() + expirationMillis
+                        )
+                )
+
+                .signWith(
+                        getSigningKey(),
+                        SignatureAlgorithm.HS256
+                )
+
+                .compact();
+    }
+
+    public String extractTokenType(String token) {
+
+        Claims claims = Jwts.parserBuilder()
+
+                .setSigningKey(getSigningKey())
+
+                .build()
+
+                .parseClaimsJws(token)
+
+                .getBody();
+
+        return claims.get("tokenType", String.class);
+    }
+
+    public long extractTokenVersion(String token) {
+
+        Claims claims = Jwts.parserBuilder()
+
+                .setSigningKey(getSigningKey())
+
+                .build()
+
+                .parseClaimsJws(token)
+
+                .getBody();
+
+        Object version = claims.get("tokenVersion");
+
+        if (version == null) {
+
+            return 1L;
+        }
+
+        if (version instanceof Number number) {
+
+            return number.longValue();
+        }
+
+        return Long.parseLong(version.toString());
     }
 
     public String extractUserId(String token) {

@@ -2,10 +2,18 @@ package com.raghunath.hotelview.controller.restaurantandinstantadmin;
 
 import com.raghunath.hotelview.entity.restaurantandinstant.Employee;
 import com.raghunath.hotelview.security.UserTypeAccessGuard;
+import com.raghunath.hotelview.dto.restaurantandinstant.*;
 import com.raghunath.hotelview.service.restaurantandinstantadmin.EmployeeService;
+import com.raghunath.hotelview.security.JwtUtil;
+
+import jakarta.validation.Valid;
+
 import lombok.RequiredArgsConstructor;
+
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 
@@ -18,63 +26,330 @@ import java.util.Map;
 public class EmployeeController {
 
     private final EmployeeService employeeService;
+
     private final UserTypeAccessGuard userTypeAccessGuard;
+
+    private final JwtUtil jwtUtil;
+
+    // ==========================================
+    // REGISTER EMPLOYEE
+    // ==========================================
 
     @PostMapping("/register")
     @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<String> addEmployee(@RequestBody Employee employee) {
-        String hotelId = SecurityContextHolder.getContext().getAuthentication().getName();
-        try {
-            String response = employeeService.registerEmployee(employee, hotelId);
-            return ResponseEntity.ok(response);
-        } catch (RuntimeException e) {
-            // Returns a 400 Bad Request alongside your explicit upgrade prompt text string
-            return ResponseEntity.badRequest().body(e.getMessage());
-        }
+    public ResponseEntity<?> registerEmployee(
+            @Valid @RequestBody
+            EmployeeRegistrationRequest request,
+            Authentication authentication
+    ) {
+
+        enforceUserType();
+
+        EmployeeResponse employee =
+                employeeService.registerEmployee(
+                        request,
+                        authentication.getName()
+                );
+
+        return ResponseEntity.ok(
+                "Employee " + employee.getName()
+                        + " registered successfully"
+        );
     }
 
-    @PostMapping("/login")
-    public ResponseEntity<Map<String, String>> login(@RequestBody Map<String, String> credentials) {
-        return ResponseEntity.ok(employeeService.login(
-                credentials.get("username"),
-                credentials.get("password")
-        ));
-    }
+    // ==========================================
+    // GET EMPLOYEE LIST
+    // ==========================================
 
     @GetMapping("/list")
     @PreAuthorize("hasRole('ADMIN')")
-    public List<Employee> listStaff() {
-        String hotelId = userTypeAccessGuard.enforceUserTypeForCurrentUser("RESTAURANT", "INSTANT");
-        return employeeService.getMyStaff(hotelId);
+    public ResponseEntity<?> getEmployees(
+            Authentication authentication
+    ) {
+
+        enforceUserType();
+
+        return ResponseEntity.ok(
+                employeeService.getEmployees(
+                        authentication.getName()
+                )
+        );
     }
 
-    @PostMapping("/refresh-token")
-    public ResponseEntity<Map<String, String>> refresh(@RequestBody Map<String, String> request) {
-        return ResponseEntity.ok(employeeService.refreshEmployeeToken(request.get("refreshToken")));
+    // ==========================================
+    // GET EMPLOYEE DETAILS
+    // ==========================================
+
+    @GetMapping("/{id}")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<?> getEmployeeById(
+            @PathVariable String id,
+            Authentication authentication
+    ) {
+
+        enforceUserType();
+
+        return ResponseEntity.ok(
+                employeeService.getEmployeeById(
+                        authentication.getName(),
+                        id
+                )
+        );
     }
+
+    // ==========================================
+    // UPDATE EMPLOYEE
+    // ==========================================
 
     @PutMapping("/{id}")
     @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<String> updateEmployee(@PathVariable String id, @RequestBody Employee employee) {
-        String hotelId = userTypeAccessGuard.enforceUserTypeForCurrentUser("RESTAURANT", "INSTANT");
-        return ResponseEntity.ok(employeeService.updateEmployee(id, hotelId, employee));
+    public ResponseEntity<?> updateEmployee(
+            @PathVariable String id,
+            @Valid @RequestBody
+            EmployeeUpdateRequest request,
+            Authentication authentication
+    ) {
+
+        enforceUserType();
+
+        return ResponseEntity.ok(
+                employeeService.updateEmployee(
+                        authentication.getName(),
+                        id,
+                        request
+                )
+        );
     }
+
+    // ==========================================
+    // ENABLE OR DISABLE LOGIN
+    // ==========================================
+
+    @PatchMapping("/{id}/login-access")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<?> updateLoginAccess(
+            @PathVariable String id,
+            @Valid @RequestBody
+            EmployeeLoginAccessRequest request,
+            Authentication authentication
+    ) {
+
+        enforceUserType();
+
+        return ResponseEntity.ok(
+                employeeService.updateLoginAccess(
+                        authentication.getName(),
+                        id,
+                        request
+                )
+        );
+    }
+
+    // ==========================================
+    // ARCHIVE EMPLOYEE
+    // ==========================================
 
     @DeleteMapping("/{id}")
     @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<String> deleteEmployee(@PathVariable String id) {
-        String hotelId = userTypeAccessGuard.enforceUserTypeForCurrentUser("RESTAURANT", "INSTANT");
-        employeeService.deleteEmployee(id, hotelId);
-        return ResponseEntity.ok("Employee deleted and sessions revoked successfully");
+    public ResponseEntity<?> archiveEmployee(
+            @PathVariable String id,
+            Authentication authentication
+    ) {
+
+        enforceUserType();
+
+        employeeService.archiveEmployee(
+                authentication.getName(),
+                id
+        );
+
+        return ResponseEntity.ok(
+                "Employee archived successfully"
+        );
     }
 
+    // ==========================================
+    // RESTORE EMPLOYEE
+    // ==========================================
+
+    @PatchMapping("/{id}/restore")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<?> restoreEmployee(
+            @PathVariable String id,
+            Authentication authentication
+    ) {
+
+        enforceUserType();
+
+        return ResponseEntity.ok(
+                employeeService.restoreEmployee(
+                        authentication.getName(),
+                        id
+                )
+        );
+    }
+
+    // ==========================================
+    // GET ARCHIVED EMPLOYEES
+    // ==========================================
+
+    @GetMapping("/archived")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<?> getArchivedEmployees(
+            Authentication authentication
+    ) {
+
+        enforceUserType();
+
+        return ResponseEntity.ok(
+                employeeService.getArchivedEmployees(
+                        authentication.getName()
+                )
+        );
+    }
+
+    // ==========================================
+    // GET SUBSCRIPTION USAGE
+    // ==========================================
+
+    @GetMapping("/subscription-usage")
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<?> getSubscriptionUsage(
+            Authentication authentication
+    ) {
+
+        enforceUserType();
+
+        return ResponseEntity.ok(
+                employeeService.getSubscriptionUsage(
+                        authentication.getName()
+                )
+        );
+    }
+
+    // ==========================================
+    // EMPLOYEE LOGIN
+    // ==========================================
+
+    @PostMapping("/login")
+    public ResponseEntity<?> login(
+            @RequestBody Map<String, String> request
+    ) {
+
+        try {
+
+            return ResponseEntity.ok(
+                    employeeService.login(
+                            request.get("username"),
+                            request.get("password")
+                    )
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            return ResponseEntity.status(
+                    HttpStatus.UNAUTHORIZED
+            ).body(
+                    Map.of(
+                            "message",
+                            exception.getMessage()
+                    )
+            );
+        }
+    }
+
+    // ==========================================
+    // REFRESH TOKEN
+    // ==========================================
+
+    @PostMapping("/refresh-token")
+    public ResponseEntity<?> refreshToken(
+            @RequestBody Map<String, String> request
+    ) {
+
+        try {
+
+            return ResponseEntity.ok(
+                    employeeService.refreshEmployeeToken(
+                            request.get("refreshToken")
+                    )
+            );
+
+        } catch (IllegalArgumentException exception) {
+
+            return ResponseEntity.status(
+                    HttpStatus.UNAUTHORIZED
+            ).body(
+                    Map.of(
+                            "message",
+                            exception.getMessage()
+                    )
+            );
+        }
+    }
+
+    // ==========================================
+    // EMPLOYEE LOGOUT
+    // ==========================================
+
     @PostMapping("/logout")
-    public ResponseEntity<String> logout(@RequestBody Map<String, String> request) {
-        String empId = SecurityContextHolder.getContext().getAuthentication().getName();
-        String token = request.get("refreshToken");
+    @PreAuthorize("hasAnyRole('WAITER','CHEF')")
+    public ResponseEntity<?> logout(
+            @RequestHeader("Authorization")
+            String authorization,
 
-        employeeService.logoutEmployee(empId, token);
+            @RequestBody Map<String, String> request
+    ) {
 
-        return ResponseEntity.ok("Staff logged out successfully");
+        if (!authorization.startsWith("Bearer ")) {
+
+            return ResponseEntity.status(
+                    HttpStatus.UNAUTHORIZED
+            ).body("Invalid authorization header");
+        }
+
+        String accessToken =
+                authorization.substring(7);
+
+        String employeeId =
+                jwtUtil.extractUserId(accessToken);
+
+        employeeService.logout(
+                employeeId,
+                request.get("refreshToken")
+        );
+
+        return ResponseEntity.ok(
+                "Employee logged out successfully"
+        );
+    }
+
+    // ==========================================
+    // USER TYPE VALIDATION
+    // ==========================================
+
+    private void enforceUserType() {
+
+        userTypeAccessGuard.enforceUserTypeForCurrentUser(
+                "RESTAURANT",
+                "INSTANT"
+        );
+    }
+
+    // ==========================================
+    // HANDLE INVALID REQUESTS
+    // ==========================================
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<?> handleInvalidRequest(
+            IllegalArgumentException exception
+    ) {
+
+        return ResponseEntity.badRequest().body(
+                Map.of(
+                        "message",
+                        exception.getMessage()
+                )
+        );
     }
 }

@@ -152,7 +152,9 @@ public class SecurityConfig {
 
                         .requestMatchers("/actuator/**").hasRole("ADMIN")
 
-                        .requestMatchers("/api/v1/admin/logout", "/api/v1/employees/logout").authenticated()
+                        .requestMatchers("/api/v1/admin/logout").authenticated()
+
+                        .requestMatchers(HttpMethod.POST, "/api/v1/employees/logout").hasAnyRole("WAITER", "CHEF")
 
                         // 2. STAFF & USER MANAGEMENT (Admin Only)
                         .requestMatchers(
@@ -164,7 +166,7 @@ public class SecurityConfig {
                                 "/api/v1/admin/submit/paymentDetails"
                         ).access(restaurantInstantAdminOnly)
 
-                        .requestMatchers("/api/v1/employees/**").hasRole("ADMIN")
+                        .requestMatchers("/api/v1/employees/**").access(restaurantInstantAdminOnly)
 
                         // 3. TABLE OPERATIONS — Restaurant only
                         .requestMatchers(HttpMethod.GET, "/api/v1/tables").access(restaurantOnlyAdminWaiter)
@@ -217,7 +219,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/v1/orders/expense").access(restaurantOnlyWaiterChefAdmin)
 
                         // 8. ACCOUNT OPERATIONS
-                        .requestMatchers("/api/v1/admin/logout", "/api/v1/employees/logout").authenticated()
+
 
                         .requestMatchers("/api/v1/instant/credit-bills/**").access(instantAdminOrWaiter)
 

@@ -4,6 +4,17 @@ import com.raghunath.hotelview.dto.restaurantandinstant.*;
 import com.raghunath.hotelview.entity.restaurantandinstant.*;
 import com.raghunath.hotelview.repository.restaurantandinstant.*;
 import com.raghunath.hotelview.security.JwtUtil;
+import com.raghunath.hotelview.entity.restaurantandinstant.Admin;
+import com.raghunath.hotelview.entity.restaurantandinstant.Employee;
+import com.raghunath.hotelview.entity.restaurantandinstant.ExpenseCategory;
+import com.raghunath.hotelview.repository.restaurantandinstant.AdminRepository;
+import com.raghunath.hotelview.repository.restaurantandinstant.EmployeeRepository;
+import com.raghunath.hotelview.service.restaurantandinstantadmin.EmployeeMutationGuard;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+
+import java.util.Objects;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -13,6 +24,7 @@ import org.springframework.cache.annotation.Caching;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
 
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -34,6 +46,7 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Update;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -45,9 +58,11 @@ import java.util.LinkedHashMap;
 import org.bson.Document;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 
@@ -74,6 +89,8 @@ public class OrderService {
     private final SalesAggregationRepository salesAggregationRepository;
     private final CustomerOrderRepository customerOrderRepository;
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+
+    private final EmployeeMutationGuard employeeMutationGuard;
 
     @Autowired
     private org.springframework.messaging.simp.SimpMessagingTemplate messagingTemplate;
@@ -2065,7 +2082,154 @@ public class OrderService {
             ExpenseRequest request
     ) {
 
+        // 1. Resolve expense category
+
+        ExpenseCategory category =
+                request.getCategory() == null
+                        ? ExpenseCategory.COMMON
+                        : request.getCategory();
+
+        request.setCategory(category);
+
+        // 2. Validate expense fields
+
+        if (request.getItem() == null
+                || request.getItem().isBlank()) {
+
+            throw new IllegalArgumentException(
+                    "Item name is required"
+            );
+        }
+
+        if (request.getTotalAmount() == null
+                || request.getTotalAmount()
+                .compareTo(BigDecimal.ZERO) <= 0) {
+
+            throw new IllegalArgumentException(
+                    "Total amount must be greater than zero"
+            );
+        }
+
+        // 3. COMMON expense - existing workflow
+
+        if (category == ExpenseCategory.COMMON) {
+
+            return saveExpenseInternal(
+                    hotelId,
+                    actualLoggedInUser,
+                    request,
+                    null
+            );
+        }
+
+        // 4. Validate admin permission for salary expense
+
+        Authentication authentication =
+                SecurityContextHolder.getContext()
+                        .getAuthentication();
+
+        boolean isAdmin =
+                authentication != null
+                        && authentication.isAuthenticated()
+                        && authentication.getAuthorities()
+                        .stream()
+                        .anyMatch(authority ->
+                                "ROLE_ADMIN".equals(
+                                        authority.getAuthority()
+                                )
+                        );
+
+        if (!isAdmin) {
+
+            throw new AccessDeniedException(
+                    "Only admin can add salary expenses"
+            );
+        }
+
+        // 5. Validate hotel ownership
+
+        if (!Objects.equals(
+                authentication.getName(),
+                hotelId
+        )) {
+
+            throw new AccessDeniedException(
+                    "Unauthorized hotel access"
+            );
+        }
+
+        // 6. Validate employee ID
+
+        if (request.getEmployeeId() == null
+                || request.getEmployeeId().isBlank()) {
+
+            throw new IllegalArgumentException(
+                    "Employee ID is required for salary expense"
+            );
+        }
+
+        // 7. Save salary expense within MongoDB transaction
+
+        return employeeMutationGuard.execute(
+
+                hotelId,
+
+                () -> {
+
+                    // Validate admin identity
+
+                    Admin admin =
+                            adminRepository.findByHotelId(
+                                    hotelId
+                            ).orElseThrow(() ->
+                                    new IllegalArgumentException(
+                                            "Admin profile not found"
+                                    )
+                            );
+
+                    if (!Objects.equals(
+                            admin.getId(),
+                            actualLoggedInUser
+                    )) {
+
+                        throw new AccessDeniedException(
+                                "Invalid admin identity"
+                        );
+                    }
+
+                    // Fetch employee from same hotel
+
+                    Employee employee =
+                            employeeRepository.findByIdAndHotelId(
+                                    request.getEmployeeId().trim(),
+                                    hotelId
+                            ).orElseThrow(() ->
+                                    new IllegalArgumentException(
+                                            "Employee not found"
+                                    )
+                            );
+
+                    // Save expense in both collections
+
+                    return saveExpenseInternal(
+                            hotelId,
+                            actualLoggedInUser,
+                            request,
+                            employee
+                    );
+                }
+        );
+    }
+
+    private Map<String, Object> saveExpenseInternal(
+            String hotelId,
+            String actualLoggedInUser,
+            ExpenseRequest request,
+            Employee employee
+    ) {
+
         // 1. Get current date and time in IST
+
         LocalDateTime now = LocalDateTime.now(
                 ZoneId.of("Asia/Kolkata")
         );
@@ -2079,82 +2243,228 @@ public class OrderService {
         );
 
         // 2. Generate existing daily item document ID
-        String itemDocId = hotelId + "_"
-                + todayStr + "_ITEMS";
+
+        String itemDocId =
+                hotelId + "_" + todayStr + "_ITEMS";
 
         // 3. Generate unique expense ID
-        String expenseId = UUID.randomUUID().toString();
 
-        String expenseAddedByName = getExpenseAddedByName(
-                hotelId,
-                actualLoggedInUser
-        );
+        String expenseId =
+                UUID.randomUUID().toString();
 
-        // 5. Handle optional price
+        // 4. Fetch logged-in user name
+
+        String expenseAddedByName =
+                getExpenseAddedByName(
+                        hotelId,
+                        actualLoggedInUser
+                );
+
+        // 5. Resolve category
+
+        ExpenseCategory category =
+                request.getCategory() == null
+                        ? ExpenseCategory.COMMON
+                        : request.getCategory();
+
+        // 6. Handle optional price
+
         Double price = request.getPrice() != null
                 ? request.getPrice().doubleValue()
                 : null;
 
-        // 6. Handle optional takenFrom
-        String takenFrom = request.getTakenFrom() != null
-                && !request.getTakenFrom().isBlank()
-                ? request.getTakenFrom().trim()
-                : null;
+        // 7. Handle optional takenFrom
+
+        String takenFrom =
+                request.getTakenFrom() != null
+                        && !request.getTakenFrom().isBlank()
+                        ? request.getTakenFrom().trim()
+                        : null;
 
         double totalAmount =
                 request.getTotalAmount().doubleValue();
 
-        // 4. Prepare expense document
-        Document expenseDocument = new Document()
-                .append("expenseId", expenseId)
-                .append("expenseAddedBy", actualLoggedInUser)
-                .append("expenseAddedByName", expenseAddedByName)
-                .append("item", request.getItem().trim())
-                .append("price", request.getPrice() != null
-                        ? request.getPrice().doubleValue()
-                        : null)
-                .append("takenFrom", takenFrom)
-                .append("totalAmount",
-                        request.getTotalAmount().doubleValue())
-                .append("expenseTime", expenseTime);
+        // 8. Prepare existing expense document
 
-        // 5. Find existing daily item summary document
+        Document expenseDocument = new Document()
+
+                .append("expenseId", expenseId)
+
+                .append("expenseAddedBy", actualLoggedInUser)
+
+                .append("expenseAddedByName", expenseAddedByName)
+
+                .append("item", request.getItem().trim())
+
+                .append("price", price)
+
+                .append("takenFrom", takenFrom)
+
+                .append("totalAmount", totalAmount)
+
+                .append("expenseTime", expenseTime)
+
+                .append("category", category.name());
+
+        // 9. Include employee ID and name for salary
+
+        if (category == ExpenseCategory.SALARY) {
+
+            if (employee == null) {
+
+                throw new IllegalArgumentException(
+                        "Employee is required for salary expense"
+                );
+            }
+
+            expenseDocument
+
+                    .append(
+                            "employeeId",
+                            employee.getId()
+                    )
+
+                    .append(
+                            "employeeName",
+                            employee.getName()
+                    );
+        }
+
+        // 10. Find existing daily item summary document
+
         Query query = new Query(
                 Criteria.where("_id").is(itemDocId)
         );
 
-        // 6. Append expense without modifying sales data
-        Update update = new Update()
-                .setOnInsert("restaurantId", hotelId)
-                .setOnInsert("date", todayStr)
-                .setOnInsert("items", new ArrayList<>())
-                .setOnInsert("totalQtySold", 0.0)
-                .setOnInsert("totalProfit", 0.0)
-                .push("expense", expenseDocument)
-                .inc("totalExpenseAmount",
-                        new Decimal128(request.getTotalAmount()));
+        // 11. Preserve existing daily summary workflow
 
-        // 7. Update existing document or create a new one
+        Update update = new Update()
+
+                .setOnInsert("restaurantId", hotelId)
+
+                .setOnInsert("date", todayStr)
+
+                .setOnInsert("items", new ArrayList<>())
+
+                .setOnInsert("totalQtySold", 0.0)
+
+                .setOnInsert("totalProfit", 0.0)
+
+                .push("expense", expenseDocument)
+
+                .inc(
+                        "totalExpenseAmount",
+                        new Decimal128(
+                                request.getTotalAmount()
+                        )
+                );
+
+        // 12. Save in existing daily_item_summary collection
+
         mongoTemplate.upsert(
                 query,
                 update,
                 "daily_item_summary"
         );
 
-        // 8. Prepare response
-        Map<String, Object> response = new LinkedHashMap<>();
+        // 13. Save separate employee salary document
 
-        response.put("message", "Expense added successfully");
+        if (category == ExpenseCategory.SALARY) {
+
+            Document employeeExpenseDocument =
+                    new Document()
+
+                            .append("_id", expenseId)
+
+                            .append("hotelId", hotelId)
+
+                            .append(
+                                    "employeeId",
+                                    employee.getId()
+                            )
+
+                            .append(
+                                    "employeeName",
+                                    employee.getName()
+                            )
+
+                            .append("amount", totalAmount)
+
+                            .append("date", todayStr)
+
+                            .append("time", expenseTime)
+
+                            .append(
+                                    "givenBy",
+                                    actualLoggedInUser
+                            )
+
+                            .append(
+                                    "givenByName",
+                                    expenseAddedByName
+                            );
+
+            mongoTemplate.insert(
+                    employeeExpenseDocument,
+                    "employee_expenses"
+            );
+        }
+
+        // 14. Prepare existing API response
+
+        Map<String, Object> response =
+                new LinkedHashMap<>();
+
+        response.put(
+                "message",
+                "Expense added successfully"
+        );
+
         response.put("expenseId", expenseId);
+
         response.put("restaurantId", hotelId);
-        response.put("expenseAddedBy", actualLoggedInUser);
-        response.put("expenseAddedByName", expenseAddedByName);
+
+        response.put(
+                "expenseAddedBy",
+                actualLoggedInUser
+        );
+
+        response.put(
+                "expenseAddedByName",
+                expenseAddedByName
+        );
+
         response.put("date", todayStr);
+
         response.put("expenseTime", expenseTime);
+
         response.put("item", request.getItem().trim());
+
         response.put("price", price);
+
         response.put("takenFrom", takenFrom);
-        response.put("totalAmount", request.getTotalAmount());
+
+        response.put(
+                "totalAmount",
+                request.getTotalAmount()
+        );
+
+        response.put("category", category.name());
+
+        // 15. Include employee information in response
+
+        if (category == ExpenseCategory.SALARY) {
+
+            response.put(
+                    "employeeId",
+                    employee.getId()
+            );
+
+            response.put(
+                    "employeeName",
+                    employee.getName()
+            );
+        }
 
         return response;
     }

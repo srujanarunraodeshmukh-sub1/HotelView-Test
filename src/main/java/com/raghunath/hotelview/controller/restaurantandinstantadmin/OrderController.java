@@ -14,6 +14,10 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.http.ResponseEntity;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
+import com.raghunath.hotelview.entity.restaurantandinstant.ExpenseCategory;
+
+import org.springframework.security.core.Authentication;
+import org.springframework.http.HttpStatus;
 
 import java.util.List;
 import java.util.Map;
@@ -262,29 +266,111 @@ public class OrderController {
 
     @PostMapping("/expense")
     public ResponseEntity<Map<String, Object>> addExpense(
-            @RequestHeader("Authorization") String authHeader,
-            @Valid @RequestBody ExpenseRequest request
+
+            @RequestHeader("Authorization")
+            String authHeader,
+
+            @Valid @RequestBody
+            ExpenseRequest request,
+
+            Authentication authentication
+
     ) {
 
-        // Validate restaurant/instant user
+        // 1. Validate restaurant/instant user
+
         String hotelId = getHotelId();
 
-        // Extract JWT token
-        String token = authHeader.substring(7).trim();
+        // 2. Validate authorization header
 
-        // Extract actual logged-in user ID
+        if (authHeader == null
+                || !authHeader.startsWith("Bearer ")) {
+
+            return ResponseEntity.status(
+                    HttpStatus.UNAUTHORIZED
+            ).body(
+                    Map.of(
+                            "message",
+                            "Invalid authorization header"
+                    )
+            );
+        }
+
+        // 3. Extract JWT token
+
+        String token =
+                authHeader.substring(7).trim();
+
+        // 4. Extract actual logged-in user ID
+
         String actualLoggedInUser =
                 jwtUtil.extractUserId(token);
 
-        // Save expense
-        Map<String, Object> response =
-                orderService.addExpense(
-                        hotelId,
-                        actualLoggedInUser,
-                        request
-                );
+        // 5. Resolve expense category
 
-        return ResponseEntity.ok(response);
+        ExpenseCategory category =
+                request.getCategory() == null
+
+                        ? ExpenseCategory.COMMON
+
+                        : request.getCategory();
+
+        request.setCategory(category);
+
+        // 6. Salary expense is allowed only for admin
+
+        if (category == ExpenseCategory.SALARY) {
+
+            boolean isAdmin =
+                    authentication != null
+
+                            && authentication.isAuthenticated()
+
+                            && authentication.getAuthorities()
+                            .stream()
+                            .anyMatch(authority ->
+
+                                    "ROLE_ADMIN".equals(
+                                            authority.getAuthority()
+                                    )
+                            );
+
+            if (!isAdmin) {
+
+                return ResponseEntity.status(
+                        HttpStatus.FORBIDDEN
+                ).body(
+                        Map.of(
+                                "message",
+                                "Only admin can add salary expenses"
+                        )
+                );
+            }
+        }
+
+        // 7. Save expense
+
+        try {
+
+            Map<String, Object> response =
+                    orderService.addExpense(
+                            hotelId,
+                            actualLoggedInUser,
+                            request
+                    );
+
+            return ResponseEntity.ok(response);
+
+        } catch (IllegalArgumentException exception) {
+
+            return ResponseEntity.badRequest().body(
+
+                    Map.of(
+                            "message",
+                            exception.getMessage()
+                    )
+            );
+        }
     }
 
     // 11. PUBLIC WEBHOOK: Receives orders from Zomato/Swiggy
