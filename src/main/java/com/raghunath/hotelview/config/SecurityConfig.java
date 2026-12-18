@@ -247,7 +247,8 @@ public class SecurityConfig {
                 "https://netbill.madhavaglobal.in",
                 "capacitor://localhost",
                 "https://www.madhavaglobal.in",
-                "https://hotel-view-scanner.vercel.app"
+                "https://hotel-view-scanner.vercel.app",
+                "https://2026-app-beta.vercel.app"
         ));
         configuration.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"));
         configuration.setAllowedHeaders(List.of("*"));
